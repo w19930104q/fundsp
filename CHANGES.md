@@ -3,6 +3,9 @@
 ### Version 0.24 (Next Version)
 
 - `Sequencer` now supports looping. Some fixes were also made.
+- `Sequencer` now supports nesting: a sequencer can be scheduled as an event inside another
+  sequencer. Reset, event dispatch and output restoration work properly for nested sequencers,
+  and block processing agrees with sample-at-a-time processing.
 - New `AudioNode` tree introspection system in the module `graph`.
 - In order to take effect, `Sequencer` changes must now be committed to the backend.
 

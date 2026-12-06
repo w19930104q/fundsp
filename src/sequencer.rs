@@ -680,6 +680,32 @@ impl Sequencer {
         None
     }
 
+    /// Update the loop point from the loop period, if we are looping.
+    pub(crate) fn update_loop_point(&mut self) {
+        self.loop_point = match self.mode {
+            ReplayMode::Loop(point) => max(
+                64.0 * self.sample_duration,
+                round(point * self.sample_rate) / self.sample_rate,
+            ),
+            _ => f64::INFINITY,
+        };
+    }
+
+    /// Reset at the loop point. This is an internal method used to implement
+    /// `ReplayMode::Loop`. Active events are shifted back by one loop period
+    /// so that they continue seamlessly into the next loop.
+    pub(crate) fn loop_reset(&mut self) {
+        for event in self.active.iter_mut() {
+            event.start_time -= self.loop_point;
+            event.end_time -= self.loop_point;
+        }
+        while let Some(event) = self.past.pop() {
+            self.ready.push(event);
+        }
+        self.time = 0.0;
+        self.active_threshold = 0.0;
+    }
+
     /// Called at end of event.
     #[inline]
     pub(crate) fn end_of_event(&mut self, i: usize) {
@@ -704,13 +730,7 @@ impl Sequencer {
 
 impl AudioUnit for Sequencer {
     fn reset(&mut self) {
-        self.loop_point = match self.mode {
-            ReplayMode::Loop(point) => max(
-                64.0 * self.sample_duration,
-                round(point * self.sample_rate) / self.sample_rate,
-            ),
-            _ => f64::INFINITY,
-        };
+        self.update_loop_point();
         if let Some((_sender, receiver)) = &mut self.front {
             // Deallocate all past events.
             while receiver.dequeue().is_some() {}
@@ -719,18 +739,15 @@ impl AudioUnit for Sequencer {
         }
         match self.mode {
             ReplayMode::All | ReplayMode::Loop(_) => {
-                if self.is_loop() {
-                    for event in self.active.iter_mut() {
-                        event.start_time -= self.loop_point;
-                        event.end_time -= self.loop_point;
-                    }
-                } else {
-                    while let Some(mut event) = self.active.pop() {
-                        event.unit.reset();
-                        self.ready.push(event);
-                    }
-                    self.active_map.clear();
+                // Restore original event times so that we replay
+                // the same event sequence after the reset.
+                while let Some(mut event) = self.active.pop() {
+                    event.start_time = event.original_start_time;
+                    event.end_time = event.original_end_time;
+                    event.unit.reset();
+                    self.ready.push(event);
                 }
+                self.active_map.clear();
                 while let Some(event) = self.past.pop() {
                     self.ready.push(event);
                 }
@@ -831,7 +848,7 @@ impl AudioUnit for Sequencer {
         }
         self.time = end_time;
         if self.time + 0.5 * self.sample_duration >= self.loop_point {
-            self.reset();
+            self.loop_reset();
         }
     }
 
@@ -930,13 +947,13 @@ impl AudioUnit for Sequencer {
         }
         self.time = end_time;
         if loop_size < size {
-            self.reset();
+            self.loop_reset();
             let mut loop_input_tmp = BufferVec::new(0);
             core::mem::swap(&mut loop_input_tmp, &mut self.loop_input_buffer);
             let mut loop_output_tmp = BufferVec::new(0);
             core::mem::swap(&mut loop_output_tmp, &mut self.loop_output_buffer);
             for channel in 0..self.inputs() {
-                for j in loop_size - size..size {
+                for j in loop_size..size {
                     loop_input_tmp.set_f32(channel, j - loop_size, input.at_f32(channel, j));
                 }
             }
@@ -944,7 +961,7 @@ impl AudioUnit for Sequencer {
             let output_ref = &mut loop_output_tmp.buffer_mut();
             self.process(size - loop_size, input_ref, output_ref);
             for channel in 0..self.outputs() {
-                for j in loop_size - size..size {
+                for j in loop_size..size {
                     output.set_f32(channel, j, output_ref.at_f32(channel, j - loop_size));
                 }
             }
@@ -1004,6 +1021,57 @@ mod tests {
     use prelude64::sine_hz;
 
     use super::*;
+    use crate::prelude64::{constant, pass};
+
+    /// Inner sequencer with beat segments at non-block-aligned times.
+    fn make_beat_inner() -> Sequencer {
+        let mut inner = Sequencer::new(0, 1, ReplayMode::All);
+        inner.push(0.0, 0.1, Fade::Smooth, 0.01, 0.01, Box::new(constant(1.0)));
+        inner.push(0.137, 0.23, Fade::Power, 0.02, 0.02, Box::new(constant(2.0)));
+        inner.push(0.4, 0.5, Fade::Smooth, 0.0, 0.0, Box::new(sine_hz(440.0)));
+        inner
+    }
+
+    /// Outer sequencer hosting inner sequencers that start in the middle of a processing block.
+    fn make_nested() -> Sequencer {
+        let mut outer = Sequencer::new(0, 1, ReplayMode::All);
+        outer.push(0.1, 1.1, Fade::Smooth, 0.01, 0.01, Box::new(make_beat_inner()));
+        outer.push(0.777, 1.5, Fade::Smooth, 0.0, 0.0, Box::new(make_beat_inner()));
+        outer
+    }
+
+    fn render_tick(sequencer: &mut Sequencer, n: usize) -> Vec<f32> {
+        let mut output = vec![0.0; n];
+        for x in output.iter_mut() {
+            let mut frame = [0.0; 1];
+            sequencer.tick(&[], &mut frame);
+            *x = frame[0];
+        }
+        output
+    }
+
+    fn render_block(sequencer: &mut Sequencer, n: usize, block: usize) -> Vec<f32> {
+        let mut output = vec![0.0; n];
+        let mut i = 0;
+        while i < n {
+            let size = min(block, n - i);
+            let input = BufferRef::empty();
+            let mut buffer = BufferVec::new(1);
+            sequencer.process(size, &input, &mut buffer.buffer_mut());
+            for j in 0..size {
+                output[i + j] = buffer.buffer_ref().at_f32(0, j);
+            }
+            i += size;
+        }
+        output
+    }
+
+    fn mismatch_count(a: &[f32], b: &[f32], tolerance: f32) -> usize {
+        a.iter()
+            .zip(b.iter())
+            .filter(|(x, y)| (**x - **y).abs() > tolerance)
+            .count()
+    }
 
     #[test]
     fn reset_replays_events() {
@@ -1038,5 +1106,122 @@ mod tests {
         back.tick(&[], &mut second);
 
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn nested_sequencer_reset_tick() {
+        let n = 88200;
+        let mut outer = make_nested();
+        // Reset in the middle of rendering, while inner sequencers are active.
+        let _ = render_tick(&mut outer, 22050);
+        outer.reset();
+        let after_reset = render_tick(&mut outer, n);
+        let reference = render_tick(&mut make_nested(), n);
+        assert_eq!(mismatch_count(&after_reset, &reference, 0.0), 0);
+    }
+
+    #[test]
+    fn nested_sequencer_reset_block() {
+        let n = 88200;
+        let mut outer = make_nested();
+        let _ = render_block(&mut outer, 22050, 64);
+        outer.reset();
+        let after_reset = render_block(&mut outer, n, 64);
+        let reference = render_block(&mut make_nested(), n, 64);
+        assert_eq!(mismatch_count(&after_reset, &reference, 0.0), 0);
+    }
+
+    #[test]
+    fn nested_sequencer_block_matches_tick() {
+        let n = 30000;
+        let tick_output = render_tick(&mut make_nested(), n);
+        for block in [1, 7, 63, 64] {
+            let block_output = render_block(&mut make_nested(), n, block);
+            assert_eq!(mismatch_count(&tick_output, &block_output, 1e-5), 0);
+        }
+    }
+
+    #[test]
+    fn nested_sequencer_with_inputs() {
+        // Input dispatch to a nested sequencer that starts in the middle of a block.
+        let make_inner = || {
+            let mut inner = Sequencer::new(1, 1, ReplayMode::All);
+            inner.push(0.0, 0.5, Fade::Smooth, 0.0, 0.0, Box::new(pass()));
+            inner
+        };
+        let make_outer = || {
+            let mut outer = Sequencer::new(1, 1, ReplayMode::All);
+            outer.push(0.1, 1.0, Fade::Smooth, 0.0, 0.0, Box::new(make_inner()));
+            outer
+        };
+        let n = 44100;
+        let input_at = |i: usize| (i as f32 * 0.001).sin();
+        let mut tick_output = vec![0.0; n];
+        let mut outer = make_outer();
+        for (i, x) in tick_output.iter_mut().enumerate() {
+            let mut frame = [0.0; 1];
+            outer.tick(&[input_at(i)], &mut frame);
+            *x = frame[0];
+        }
+        let mut block_output = vec![0.0; n];
+        let mut outer = make_outer();
+        let mut i = 0;
+        while i < n {
+            let size = min(64, n - i);
+            let mut input = BufferVec::new(1);
+            for j in 0..size {
+                input.set_f32(0, j, input_at(i + j));
+            }
+            let mut buffer = BufferVec::new(1);
+            outer.process(size, &input.buffer_ref(), &mut buffer.buffer_mut());
+            for j in 0..size {
+                block_output[i + j] = buffer.buffer_ref().at_f32(0, j);
+            }
+            i += size;
+        }
+        assert_eq!(mismatch_count(&tick_output, &block_output, 1e-5), 0);
+    }
+
+    #[test]
+    fn nested_loop_sequencer() {
+        // Inner sequencer loops a beat segment while hosted by the outer sequencer.
+        let make_inner = || {
+            let mut inner = Sequencer::new(0, 1, ReplayMode::Loop(0.5));
+            inner.push(0.0, 0.1, Fade::Smooth, 0.0, 0.0, Box::new(constant(1.0)));
+            inner.push(0.25, 0.3, Fade::Smooth, 0.0, 0.0, Box::new(constant(2.0)));
+            inner
+        };
+        let make_outer = || {
+            let mut outer = Sequencer::new(0, 1, ReplayMode::All);
+            outer.push(0.1, 2.0, Fade::Smooth, 0.0, 0.0, Box::new(make_inner()));
+            outer
+        };
+        let n = 88200;
+        let tick_output = render_tick(&mut make_outer(), n);
+        let block_output = render_block(&mut make_outer(), n, 64);
+        assert_eq!(mismatch_count(&tick_output, &block_output, 1e-5), 0);
+        // An external reset replays the same event sequence.
+        let mut outer = make_outer();
+        let _ = render_tick(&mut outer, 30000);
+        outer.reset();
+        let after_reset = render_tick(&mut outer, n);
+        assert_eq!(mismatch_count(&after_reset, &tick_output, 0.0), 0);
+    }
+
+    #[test]
+    fn loop_sequencer_block_matches_tick() {
+        // Output is restored properly when a block straddles the loop point.
+        let make_loop = || {
+            let mut sequencer = Sequencer::new(0, 1, ReplayMode::Loop(0.03));
+            sequencer.push(0.0, 0.01, Fade::Smooth, 0.0, 0.0, Box::new(constant(1.0)));
+            sequencer.push(0.02, 0.025, Fade::Smooth, 0.0, 0.0, Box::new(constant(2.0)));
+            sequencer
+        };
+        let n = 5000;
+        let tick_output = render_tick(&mut make_loop(), n);
+        for block in [1, 17, 64] {
+            let block_output = render_block(&mut make_loop(), n, block);
+            assert_eq!(mismatch_count(&tick_output, &block_output, 1e-5), 0);
+        }
     }
 }
