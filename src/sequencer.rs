@@ -118,102 +118,6 @@ pub(crate) struct Edit {
     pub fade_out: f64,
 }
 
-#[inline]
-fn fade_in(
-    sample_duration: f64,
-    time: f64,
-    end_time: f64,
-    start_index: usize,
-    end_index: usize,
-    ease: Fade,
-    fade_duration: f64,
-    fade_start_time: f64,
-    output: &mut BufferMut,
-) {
-    let fade_end_time = fade_start_time + fade_duration;
-    if fade_duration > 0.0 && fade_end_time > time {
-        let fade_end_i = if fade_end_time >= end_time {
-            end_index
-        } else {
-            round((fade_end_time - time) / sample_duration) as usize
-        };
-        let fade_phase = delerp(
-            fade_start_time,
-            fade_end_time,
-            time + start_index as f64 * sample_duration,
-        ) as f32;
-        let fade_d = (sample_duration / fade_duration) as f32;
-        match ease {
-            Fade::Power => {
-                for channel in 0..output.channels() {
-                    let mut fade = fade_phase;
-                    for x in output.channel_f32_mut(channel)[..fade_end_i].iter_mut() {
-                        *x *= sine_ease(fade);
-                        fade += fade_d;
-                    }
-                }
-            }
-            Fade::Smooth => {
-                for channel in 0..output.channels() {
-                    let mut fade = fade_phase;
-                    for x in output.channel_f32_mut(channel)[..fade_end_i].iter_mut() {
-                        *x *= smooth5(fade);
-                        fade += fade_d;
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[inline]
-fn fade_out(
-    sample_duration: f64,
-    time: f64,
-    end_time: f64,
-    _start_index: usize,
-    end_index: usize,
-    ease: Fade,
-    fade_duration: f64,
-    fade_end_time: f64,
-    output: &mut BufferMut,
-) {
-    let fade_start_time = fade_end_time - fade_duration;
-    if fade_duration > 0.0 && fade_start_time < end_time {
-        let fade_i = if fade_start_time <= time {
-            0
-        } else {
-            round((fade_start_time - time) / sample_duration) as usize
-        };
-        let fade_phase = delerp(
-            fade_start_time,
-            fade_end_time,
-            time + fade_i as f64 * sample_duration,
-        ) as f32;
-        let fade_d = (sample_duration / fade_duration) as f32;
-        match ease {
-            Fade::Power => {
-                for channel in 0..output.channels() {
-                    let mut fade = fade_phase;
-                    for x in output.channel_f32_mut(channel)[fade_i..end_index].iter_mut() {
-                        *x *= sine_ease(1.0 - fade);
-                        fade += fade_d;
-                    }
-                }
-            }
-            Fade::Smooth => {
-                for channel in 0..output.channels() {
-                    let mut fade = fade_phase;
-                    for x in output.channel_f32_mut(channel)[fade_i..end_index].iter_mut() {
-                        *x *= smooth5(1.0 - fade);
-                        fade += fade_d;
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Controls whether a sequencer retains and replays events after a reset.
 #[derive(Clone)]
 pub enum ReplayMode {
@@ -836,120 +740,24 @@ impl AudioUnit for Sequencer {
     }
 
     fn process(&mut self, size: usize, input: &BufferRef, output: &mut BufferMut) {
-        if !self.is_replay() {
-            while let Some(_) = self.past.pop() {}
-        }
-        if size == 0 {
-            return;
-        }
-        output.clear();
-        let end_time = min(
-            self.time + self.sample_duration * size as f64,
-            self.loop_point,
-        );
-        self.ready_to_active(end_time);
-        let mut i = 0;
-        let loop_size = if self.is_loop() {
-            round(max(0.0, self.loop_point - self.time) * self.sample_rate) as usize
-        } else {
-            size
-        };
-        while i < self.active.len() {
-            if self.active[i].end_time <= self.time + 0.5 * self.sample_duration {
-                self.end_of_event(i);
-            } else {
-                let start_index = if self.active[i].start_time <= self.time {
-                    0
-                } else {
-                    round((self.active[i].start_time - self.time) * self.sample_rate) as usize
-                };
-                let end_index = if self.active[i].end_time >= end_time {
-                    min(size, loop_size)
-                } else {
-                    min(
-                        loop_size,
-                        round((self.active[i].end_time - self.time) * self.sample_rate) as usize,
-                    )
-                };
-                if end_index > start_index {
-                    let mut buffer_output = self.buffer.buffer_mut();
-                    let node_input = if start_index == 0 {
-                        input
-                    } else {
-                        input.span(start_index, end_index - start_index, &mut self.input_buffer);
-                        &self.input_buffer.buffer_ref()
-                    };
-                    self.active[i].unit.process(
-                        end_index - start_index,
-                        node_input,
-                        &mut buffer_output,
-                    );
-                    fade_in(
-                        self.sample_duration,
-                        self.time,
-                        end_time,
-                        start_index,
-                        end_index,
-                        self.active[i].fade_ease.clone(),
-                        self.active[i].fade_in,
-                        self.active[i].start_time,
-                        &mut buffer_output,
-                    );
-                    fade_out(
-                        self.sample_duration,
-                        self.time,
-                        end_time,
-                        start_index,
-                        end_index,
-                        self.active[i].fade_ease.clone(),
-                        self.active[i].fade_out,
-                        self.active[i].end_time,
-                        &mut buffer_output,
-                    );
-                    if start_index == 0 {
-                        for channel in 0..self.outputs {
-                            for j in 0..end_index >> SIMD_S {
-                                output.add(channel, j, buffer_output.at(channel, j));
-                            }
-                            for j in end_index & !SIMD_M..end_index {
-                                output.channel_f32_mut(channel)[j] +=
-                                    buffer_output.channel_f32(channel)[j - start_index];
-                            }
-                        }
-                    } else {
-                        for channel in 0..self.outputs {
-                            for j in start_index..end_index {
-                                output.channel_f32_mut(channel)[j] +=
-                                    buffer_output.channel_f32(channel)[j - start_index];
-                            }
-                        }
-                    }
-                }
-                i += 1;
+        debug_assert!(size <= MAX_BUFFER_SIZE);
+        debug_assert!(input.channels() == self.inputs());
+        debug_assert!(output.channels() == self.outputs());
+
+        // Keep block processing on the same sample-accurate event and loop
+        // boundary state machine as `tick`. This makes output independent of
+        // how a caller partitions the stream into blocks.
+        let mut input_frame = vec![0.0_f32; self.inputs];
+        let mut output_frame = vec![0.0_f32; self.outputs];
+
+        for i in 0..size {
+            for channel in 0..self.inputs {
+                input_frame[channel] = input.at_f32(channel, i);
             }
-        }
-        self.time = end_time;
-        if loop_size < size {
-            self.reset();
-            let mut loop_input_tmp = BufferVec::new(0);
-            core::mem::swap(&mut loop_input_tmp, &mut self.loop_input_buffer);
-            let mut loop_output_tmp = BufferVec::new(0);
-            core::mem::swap(&mut loop_output_tmp, &mut self.loop_output_buffer);
-            for channel in 0..self.inputs() {
-                for j in loop_size - size..size {
-                    loop_input_tmp.set_f32(channel, j - loop_size, input.at_f32(channel, j));
-                }
+            self.tick(&input_frame, &mut output_frame);
+            for channel in 0..self.outputs {
+                output.set_f32(channel, i, output_frame[channel]);
             }
-            let input_ref = &loop_input_tmp.buffer_ref();
-            let output_ref = &mut loop_output_tmp.buffer_mut();
-            self.process(size - loop_size, input_ref, output_ref);
-            for channel in 0..self.outputs() {
-                for j in loop_size - size..size {
-                    output.set_f32(channel, j, output_ref.at_f32(channel, j - loop_size));
-                }
-            }
-            core::mem::swap(&mut loop_input_tmp, &mut self.loop_input_buffer);
-            core::mem::swap(&mut loop_output_tmp, &mut self.loop_output_buffer);
         }
     }
 

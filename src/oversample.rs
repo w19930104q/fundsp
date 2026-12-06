@@ -171,14 +171,27 @@ where
 
     #[inline]
     fn process(&mut self, size: usize, input: &BufferRef, output: &mut BufferMut) {
+        debug_assert!(size <= MAX_BUFFER_SIZE);
+
         let mut inner_input: BufferArray<Self::Inputs> = BufferArray::new();
         let mut inner_output: BufferArray<Self::Outputs> = BufferArray::new();
 
-        for offset in [0, size / 2] {
-            // interpolate into input buffer (half of input)
-            for i in 0..size / 2 {
+        // Each outer sample produces two inner samples. A `BufferArray` holds
+        // MAX_BUFFER_SIZE samples, so process at most MAX_BUFFER_SIZE / 2
+        // outer samples in one child block.
+        let mut outer_offset = 0;
+        while outer_offset < size {
+            let outer_count = min(size - outer_offset, MAX_BUFFER_SIZE / 2);
+            let inner_size = outer_count * 2;
+
+            inner_input.clear();
+            inner_output.clear();
+
+            // Interpolate the outer block into even and odd inner samples.
+            for i in 0..outer_count {
+                let outer_index = outer_offset + i;
                 for channel in 0..Self::Inputs::USIZE {
-                    self.inv[channel][self.input_rb_index] = input.at_f32(channel, i + offset);
+                    self.inv[channel][self.input_rb_index] = input.at_f32(channel, outer_index);
 
                     let (even, odd) = interpolating_filter(&self.inv[channel], self.input_rb_index);
                     inner_input.set_f32(channel, i * 2, even);
@@ -188,26 +201,29 @@ where
                 self.input_rb_index = (self.input_rb_index + 1) & 0x7f;
             }
 
-            // process
+            // Process the complete inner block in sample order.
             self.x.process(
-                size,
-                &(inner_input.buffer_ref()),
+                inner_size,
+                &inner_input.buffer_ref(),
                 &mut inner_output.buffer_mut(),
             );
 
-            // decimate into output buffer (half of output)
-            for i in 0..size / 2 {
-                for channel in 0..Self::Inputs::USIZE {
+            // Decimate the two inner outputs for each outer sample.
+            for i in 0..outer_count {
+                let outer_index = outer_offset + i;
+                for channel in 0..Self::Outputs::USIZE {
                     self.outv[channel][self.output_rb_index] = inner_output.at_f32(channel, i * 2);
                     let next_output_index = (self.output_rb_index + 1) & 0x7f;
                     self.outv[channel][next_output_index] = inner_output.at_f32(channel, i * 2 + 1);
 
                     let output_sample = decimating_filter(&self.outv[channel], next_output_index);
-                    output.set_f32(channel, i + offset, output_sample);
+                    output.set_f32(channel, outer_index, output_sample);
                 }
 
                 self.output_rb_index = (self.output_rb_index + 2) & 0x7f;
             }
+
+            outer_offset += outer_count;
         }
     }
 
